@@ -395,12 +395,20 @@ class MinimaxH3ImagePipeline(minimax_h3.MinimaxH3Pipeline):
         assert text_embeds.shape[:2] == attention_mask.shape[:2]
         attention_mask = attention_mask.to(torch.bool)
         text_tags = inputs.get('text_token_tags_0', None)
-        if text_tags is not None and text_tags.numel() > 0:
-            text_tags = torch.stack(
-                [torch.cat([u, u.new_full((max_seq_len - u.size(0),), -1, dtype=u.dtype)]) for u in text_tags]
-            )
-        elif text_tags is not None:
-            text_tags = text_tags.new_empty((text_embeds.shape[0], 0), dtype=torch.long)
+        if text_tags is not None:
+            # The collate fn only stacks features into a single tensor when all examples
+            # have the same shape; tags have variable length per example, so with batch
+            # size > 1 this arrives as a list of per-example tensors.
+            if torch.is_tensor(text_tags):
+                text_tags = list(text_tags.unbind(0))
+            if len(text_tags) > 0:
+                # pad with the plain-text tag (1), not -1: mod_row feeds torch.gather,
+                # which rejects negative indices
+                text_tags = torch.stack(
+                    [torch.cat([u, u.new_full((max_seq_len - u.size(0),), 1, dtype=u.dtype)]) for u in text_tags]
+                )
+            else:
+                text_tags = text_embeds.new_empty((text_embeds.shape[0], 0), dtype=torch.long)
         return text_embeds, attention_mask, text_tags
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
