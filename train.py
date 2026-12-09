@@ -285,6 +285,20 @@ if __name__ == '__main__':
 
     set_config_defaults(config)
     common.AUTOCAST_DTYPE = config['model']['dtype']
+    # Model files do `from utils.common import AUTOCAST_DTYPE`, which copies the
+    # value at import time (still None, before the assignment above). Their
+    # `@torch.autocast('cuda', dtype=AUTOCAST_DTYPE)` decorators therefore end up
+    # with dtype=None, which silently means the *default* autocast dtype =
+    # float16 (max 65504). That causes sporadic inf/NaN in the forward pass.
+    # Setting the process-wide default autocast dtype fixes every model, and
+    # every autocast context created with dtype=None, in one place.
+    _autocast_dtype = DTYPE_MAP.get(config['model']['dtype'], torch.bfloat16) if isinstance(config['model']['dtype'], str) else config['model']['dtype']
+    if _autocast_dtype in (torch.float16, torch.bfloat16, torch.float32):
+        torch.set_autocast_dtype('cuda', _autocast_dtype)
+    else:
+        torch.set_autocast_dtype('cuda', torch.bfloat16)
+    common.AUTOCAST_DTYPE = _autocast_dtype
+    print(f'Autocast dtype for cuda: {torch.get_autocast_dtype("cuda")}')
     dataset_util.UNCOND_FRACTION = config.get('uncond_fraction', 0.0)
     if map_num_proc := config.get('map_num_proc', None):
         dataset_util.NUM_PROC = map_num_proc
@@ -708,6 +722,41 @@ if __name__ == '__main__':
             import pytorch_optimizer
             klass = getattr(pytorch_optimizer, optim_type)
 
+        # Guard against NaN/Inf poisoning the weights permanently. A single bad
+        # gradient, or an update that overflows in the optimizer's fp32 state
+        # (finite grad in -> NaN param out), would otherwise corrupt the weights
+        # and the loss would stay NaN for the rest of the run. We:
+        #   1. check grads before the step and skip the step if any are non-finite,
+        #   2. snapshot params, run the step, and roll back any param that came out
+        #      non-finite (also drop its optimizer state so it can recover).
+        # Disable with allow_nonfinite_grads = true.
+        if not kwargs.pop('allow_nonfinite_grads', False):
+            _orig_step = klass.step
+            def _guarded_step(self, closure=None, _orig=_orig_step):
+                params = [p for group in self.param_groups for p in group['params'] if p.requires_grad]
+                bad_grad = any(p.grad is not None and not torch.isfinite(p.grad).all() for p in params)
+                if bad_grad:
+                    print('WARNING: non-finite gradients detected, skipping optimizer step')
+                    # Zero out grads so the stale NaNs don't accumulate into the next step.
+                    for p in params:
+                        if p.grad is not None:
+                            p.grad.zero_()
+                    return None
+                # Snapshot only the params that will actually be updated (LoRA = small).
+                snap = [(p, p.detach().clone()) for p in params if p.grad is not None]
+                ret = _orig(self, closure)
+                bad_params = [(p, s) for p, s in snap if not torch.isfinite(p).all()]
+                if bad_params:
+                    names = [getattr(p, 'original_name', '<unknown>') for p, _ in bad_params]
+                    print(f'WARNING: optimizer produced non-finite parameters in {len(bad_params)} tensors, rolling back. First: {names[:3]}')
+                    for p, s in bad_params:
+                        p.data.copy_(s)
+                        # Drop poisoned optimizer state (exp_avg/exp_avg_sq/lr_mask/etc.)
+                        # so it re-initializes instead of producing NaN updates forever.
+                        self.state.pop(p, None)
+                return ret
+            klass.step = _guarded_step
+
         if optim_config.get('gradient_release', False):
             # Prevent deepspeed from logging every single param group lr
             def _report_progress(self, step):
@@ -913,6 +962,27 @@ if __name__ == '__main__':
     tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None
     saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model)
 
+    # Cumulative wall-clock training time, persisted in output_dir so it survives
+    # resumes/new runs. Logged to tensorboard as time/total_train_time_sec and
+    # time/total_train_time_hours so total training time is visible across resumes.
+    train_time_file = os.path.join(config['output_dir'], '.train_time.json')
+    total_train_time_sec = 0.0
+    if is_main_process():
+        try:
+            with open(train_time_file) as f:
+                total_train_time_sec = float(json.load(f).get('total_seconds', 0.0))
+        except (FileNotFoundError, ValueError, OSError):
+            pass
+        print(f'Cumulative prior training time: {total_train_time_sec/3600:.2f} hours')
+    train_loop_start_time = time.time()
+
+    def _save_train_time(cumulative_sec):
+        try:
+            with open(train_time_file, 'w') as f:
+                json.dump({'total_seconds': cumulative_sec}, f)
+        except OSError:
+            pass
+
     disable_block_swap_for_eval = config.get('disable_block_swap_for_eval', False)
     if config['eval_before_first_step'] and not resume_from_checkpoint:
         evaluate(model, model_engine, eval_dataloaders, tb_writer, 0, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
@@ -925,6 +995,48 @@ if __name__ == '__main__':
         model_engine.reset_activation_shape()
         iterator = get_data_iterator_for_step(train_dataloader, model_engine)
         loss = model_engine.train_batch(iterator).item()
+
+        # Diagnostic probe: on the first non-finite loss, sweep the whole diffusion
+        # model for non-finite tensors so we can see WHAT is NaN (base weights,
+        # floating LoRA copies, buffers, optimizer state) instead of guessing.
+        if loss != loss or loss in (float('inf'), float('-inf')):
+            if not getattr(model, '_nan_probe_done', False):
+                model._nan_probe_done = True
+                print('[NaN PROBE] non-finite loss detected, sweeping model tensors...')
+                suspects = []
+
+                def _check(kind, name, t, extra=''):
+                    try:
+                        if torch.is_tensor(t) and not torch.isfinite(t.detach().to(torch.float32)).all():
+                            nan_c = torch.isnan(t.detach().to(torch.float32)).sum().item()
+                            suspects.append((kind, name, str(getattr(t, 'device', '?')), str(getattr(t, 'dtype', '?')), f'{nan_c} nan', extra))
+                    except Exception as e:
+                        print(f'  [probe] could not check {kind} {name}: {e}')
+
+                dm = getattr(model, 'diffusion_model', None)
+                if dm is not None:
+                    for n, p in dm.named_parameters():
+                        _check('param', n, p, f'req_grad={p.requires_grad}')
+                    for n, b in dm.named_buffers():
+                        _check('buffer', n, b)
+                if hasattr(model, 'named_parameters'):
+                    for n, p in model.named_parameters():
+                        if not n.startswith('diffusion_model.'):
+                            _check('other_param', n, p, f'req_grad={p.requires_grad}')
+                for k, st in list(getattr(optimizer, 'state', {}).items()):
+                    pname = getattr(k, 'original_name', '?')
+                    if isinstance(st, dict):
+                        for sk, sv in st.items():
+                            if torch.is_tensor(sv) or hasattr(sv, 'shape'):
+                                _check('optim_state', f'{pname}.{sk}', sv)
+                print(f'[NaN PROBE] found {len(suspects)} non-finite tensor(s):')
+                for s in suspects[:60]:
+                    print('  ', s)
+                # If nothing is non-finite, the overflow happens inside the forward
+                # pass math itself (activations), not in any stored weight.
+                if not suspects:
+                    print('[NaN PROBE] all stored tensors are finite -> NaN is generated inside the forward/backward math')
+
         epoch_loss += loss
         num_steps += 1
         train_dataloader.sync_epoch()
@@ -942,6 +1054,19 @@ if __name__ == '__main__':
                 wandb.log({'train/loss': loss, 'step': x_axis})
                 if hasattr(optimizer, '_grad_norm'):
                     wandb.log({'train/grad_norm': optimizer._grad_norm, 'step': x_axis})
+            current_lr = optimizer.param_groups[0]['lr']
+            tb_writer.add_scalar(f'train/lr', current_lr, x_axis)
+            if len(optimizer.param_groups) > 1:
+                for i, pg in enumerate(optimizer.param_groups):
+                    tb_writer.add_scalar(f'train/lr_param_group_{i}', pg['lr'], x_axis)
+            if wandb_enable:
+                wandb.log({'train/lr': current_lr, 'step': x_axis})
+            # Cumulative training time across all runs/resumes
+            cumulative_train_time = total_train_time_sec + (time.time() - train_loop_start_time)
+            tb_writer.add_scalar('time/total_train_time_sec', cumulative_train_time, x_axis)
+            tb_writer.add_scalar('time/total_train_time_hours', cumulative_train_time / 3600, x_axis)
+            if step % (config['logging_steps'] * 10) == 0:
+                _save_train_time(cumulative_train_time)
             if optimizer.__class__.__name__ == 'Prodigy':
                 prodigy_d = get_prodigy_d(optimizer)
                 tb_writer.add_scalar(f'train/prodigy_d', prodigy_d, x_axis)
@@ -980,4 +1105,7 @@ if __name__ == '__main__':
         saver.save_model(final_model_name)
 
     if is_main_process():
+        cumulative_train_time = total_train_time_sec + (time.time() - train_loop_start_time)
+        _save_train_time(cumulative_train_time)
+        print(f'Total cumulative training time: {cumulative_train_time/3600:.2f} hours ({cumulative_train_time:.0f} seconds)')
         print('TRAINING COMPLETE!')

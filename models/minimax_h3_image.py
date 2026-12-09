@@ -185,8 +185,8 @@ class FinalLayer(nn.Module):
         return self.video_out.weight.shape[0] // self.video_dim
 
 
-# Patch these after importing models.minimax_h3 (which patches them with video variants that
-# don't support the image checkpoint's PDD head bank or per-token mod rows).
+# Patch these after importing models.minimax_h3 (whose video DiTBlock also accepts per-token
+# mod rows, but doesn't carry the image checkpoint's PDD head bank handling in FinalLayer).
 comfy.ldm.minimax.model.DiTBlock = DiTBlock
 comfy.ldm.minimax.model.FinalLayer = FinalLayer
 

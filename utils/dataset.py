@@ -506,10 +506,23 @@ class DirectoryDataset:
         self.ars = dedup_and_sort(self.ars)
         self.log_ars = np.log(self.ars)
         frame_buckets = self.directory_config.get('frame_buckets', self.dataset_config.get('frame_buckets', [1]))
+        # By default, treat the largest frame bucket as a maximum and generate intermediate buckets of the
+        # form k*frame_bucket_step+frame_bucket_offset, so shorter videos get bucketed down to the nearest
+        # valid frame count instead of being skipped. Set frame_bucket_step = 0 to get the old behavior
+        # (exact buckets only).
+        frame_bucket_step = self.directory_config.get('frame_bucket_step', self.dataset_config.get('frame_bucket_step', 17))
+        frame_bucket_offset = self.directory_config.get('frame_bucket_offset', self.dataset_config.get('frame_bucket_offset', 5))
+        if frame_bucket_step and frame_bucket_step > 0:
+            max_frames = max(frame_buckets)
+            num_generated = int((max_frames - frame_bucket_offset) // frame_bucket_step)
+            generated = [k * frame_bucket_step + frame_bucket_offset for k in range(1, num_generated + 1)]
+            if is_main_process():
+                print(f'frame_bucket_step={frame_bucket_step}, offset={frame_bucket_offset}: generated intermediate frame buckets {generated} below max={max_frames}')
+            frame_buckets = list(frame_buckets) + generated
         if 1 not in frame_buckets:
             # always have an image bucket for convenience
             frame_buckets.append(1)
-        frame_buckets.sort()
+        frame_buckets = sorted(set(frame_buckets))
         self.frame_buckets = np.array(frame_buckets)
 
         online_captions = directory_config.get('online_captions', dataset_config.get('online_captions', False))
