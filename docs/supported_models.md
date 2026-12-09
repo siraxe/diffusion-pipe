@@ -619,6 +619,24 @@ shift = 3
 ```
 This configuration should train a LoRA with 24GB VRAM. Models are saved in ComfyUI format.
 
+## Ideogram 4.6
+```
+[model]
+type = 'ideogram4'
+diffusion_model = '/data2/imagegen_models/comfyui-models/ideogram46.safetensors'
+vae = '/home/anon/ComfyUI/models/vae/flux2-vae.safetensors'
+text_encoders = [
+    {path = '/data2/imagegen_models/comfyui-models/qwen3vl_8b_fp8_scaled.safetensors', type = 'ideogram4'}
+]
+dtype = 'bfloat16'
+diffusion_model_dtype = 'float8'
+timestep_sample_method = 'logit_normal'
+shift = 3
+```
+Same `type = 'ideogram4'` as above. The 4.6 checkpoint is detected by its `ref_latent_proj` weights, which also switches the latent normalization to 4.6's own per-channel statistics (scale + shift on top of the Flux.2 VAE latents), so dataset caching and sampling stay consistent.
+
+Reference-image (edit) training uses the standard `control_path` mechanism, like [Flux Kontext](../examples/flux_kontext_dataset.toml): every target image is paired with a reference image of the same stem. The reference is VAE-encoded at the target's size bucket and packed as reference tokens between the text and the image, and the prompt template's trailing `<|im_start|>assistant\n` is dropped automatically (references continue the user turn). One reference per example; references of mixed sizes within a batch are zero-padded and masked out of attention. Without `control_path` in the dataset, 4.6 trains as plain text-to-image. Note the reference roughly doubles the sequence length (a reference token is a 4x4 patch of the latent), so expect higher VRAM and attention-mask memory than 4.0.
+
 ## Krea 2
 ```
 [model]
