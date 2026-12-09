@@ -10,7 +10,8 @@ from models.base import ComfyPipeline, make_contiguous
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
-from comfy.ldm.ideogram4.model import _split_half_rope_matrix, ASSISTANT_PROMPT_TOKENS
+from comfy.ldm.ideogram4.model import Ideogram4Attention, _split_half_rope_matrix, ASSISTANT_PROMPT_TOKENS
+from comfy.ldm.modules.attention import ComfyAttention
 from comfy.text_encoders.llama import precompute_freqs_cis
 from safetensors import safe_open
 
@@ -48,6 +49,38 @@ class Ideogram4Pipeline(ComfyPipeline):
             layers.append(TransformerLayer(block, i, self.offloader))
         layers.append(FinalLayer(diffusion_model))
         return layers
+
+    def load_diffusion_model(self):
+        super().load_diffusion_model()
+
+        # The training attention path (comfy_kitchen RoPE has no backward, so
+        # comfy/ldm/ideogram4/model.py uses plain RMSNorm while in training)
+        # runs q/k through ComfyUI's RMSNorm inside autocast. Autocast keeps
+        # RMSNorm in fp32, so q/k come out fp32 while v stays bf16, and every
+        # attention backend requires matching dtypes. Cast the norm outputs
+        # back to the activation dtype.
+        def _cast_norm_output(module, args, output):
+            return output.to(args[0].dtype)
+
+        # Quantized checkpoints embed a per-module comfy_attention.config that
+        # selects inference-only kernels (e.g. comfy_kitchen_int8). Those
+        # kernels also run without autograd, which silently detaches every
+        # attention output and freezes the attention LoRA weights. Clear them
+        # so attention takes the regular autograd-capable path, same as the
+        # MiniMax H3 pipeline does.
+        num_disabled = 0
+        disabled_methods = set()
+        for module in self.diffusion_model.modules():
+            if isinstance(module, ComfyAttention) and module.function is not None:
+                disabled_methods.add(module.method)
+                module.function = None
+                module.method = None
+                num_disabled += 1
+            if isinstance(module, Ideogram4Attention):
+                module.norm_q.register_forward_hook(_cast_norm_output)
+                module.norm_k.register_forward_hook(_cast_norm_output)
+        if num_disabled > 0:
+            print(f'Disabled {num_disabled} inference-only attention kernel(s) ({", ".join(map(str, disabled_methods))}) so attention is trainable')
 
     # def to_layers(self):
     #     return [Wrapper(self.diffusion_model)]
