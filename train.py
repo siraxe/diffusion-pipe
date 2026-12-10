@@ -715,6 +715,9 @@ if __name__ == '__main__':
         elif optim_type_lower == 'automagic':
             from optimizers import automagic
             klass = automagic.Automagic
+        elif optim_type_lower == 'automagic3':
+            from optimizers import automagic3
+            klass = automagic3.Automagic3
         elif optim_type_lower == 'genericoptim':
             from optimizers import generic_optim
             klass = generic_optim.GenericOptim
@@ -1070,8 +1073,13 @@ if __name__ == '__main__':
             if optimizer.__class__.__name__ == 'Prodigy':
                 prodigy_d = get_prodigy_d(optimizer)
                 tb_writer.add_scalar(f'train/prodigy_d', prodigy_d, x_axis)
-            if optimizer.__class__.__name__ in ('Automagic', 'GenericOptim'):
-                lrs, avg_lr = _get_automagic_lrs(optimizer)
+            if optimizer.__class__.__name__ in ('Automagic', 'GenericOptim', 'Automagic3'):
+                if optimizer.__class__.__name__ == 'Automagic3':
+                    # Automagic3 keeps one lr per param group.
+                    lrs = torch.tensor(optimizer.get_learning_rates(), dtype=torch.float32)
+                    avg_lr = lrs.mean()
+                else:
+                    lrs, avg_lr = _get_automagic_lrs(optimizer)
                 if avg_lr > 0:
                     tb_writer.add_histogram(f'train/automagic_lrs', lrs, x_axis)
                     tb_writer.add_scalar(f'train/automagic_avg_lr', avg_lr, x_axis)
