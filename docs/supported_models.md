@@ -632,8 +632,20 @@ dtype = 'bfloat16'
 diffusion_model_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
 shift = 3
+# LoRA scope: the per-block AdaLN modulation is adapted by default. Set false
+# to train attention + MLP only, as Ideogram's official LoRA recipe does.
+#include_adaln = true
+# Sample Ideogram's official logit-normal timesteps (mean 1, std 1) instead of
+# the shift / sigmoid_scale approximation above.
+#approx_shift = true
+#timestep_mean = 1.0
+#timestep_std = 1.0
 ```
 Same `type = 'ideogram4'` as above. The 4.6 checkpoint is detected by its `ref_latent_proj` weights, which also switches the latent normalization to 4.6's own per-channel statistics (scale + shift on top of the Flux.2 VAE latents), so dataset caching and sampling stay consistent.
+
+Two training options are specific to this pipeline:
+- `include_adaln` (default `true`): the class-based adapter target sweep picks up the per-block `adaln_modulation` Linear. Ideogram's official recipe and Fizgig leave it frozen; set `include_adaln = false` to train attention + MLP only.
+- `approx_shift` (default `false`): when true, each step's timestep is sampled from the official logit-normal (mean 1, std 1), and `shift` / `sigmoid_scale` are ignored. `timestep_mean` / `timestep_std` override the distribution's parameters.
 
 Reference-image (edit) training uses the standard `control_path` mechanism, like [Flux Kontext](../examples/flux_kontext_dataset.toml): every target image is paired with a reference image of the same stem. The reference is VAE-encoded at the target's size bucket and packed as reference tokens between the text and the image, and the prompt template's trailing `<|im_start|>assistant\n` is dropped automatically (references continue the user turn). One reference per example; references of mixed sizes within a batch are zero-padded and masked out of attention. Without `control_path` in the dataset, 4.6 trains as plain text-to-image. Note the reference roughly doubles the sequence length (a reference token is a 4x4 patch of the latent), so expect higher VRAM and attention-mask memory than 4.0.
 
@@ -663,7 +675,7 @@ text_encoders = [
     {path = '/data2/imagegen_models/comfyui-models/qwen3vl_32b_minimax_h3_int8_convrot.safetensors', type = 'minimax'}
 ]
 dtype = 'bfloat16'
-timestep_sample_method = 'uniform'  # or logit_normal
+timestep_sample_method = 'uniform'  # or logit_normal, cosine_mix
 shift = 8  # IDK what this should be but 1 is way too low for videos
 # CFG-augmented training to preserve distillation. Use either this or a training adapter (not both).
 cfg = 4

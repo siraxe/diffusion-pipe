@@ -7,7 +7,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import ComfyPipeline, make_contiguous
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, cosine_mix_icdf
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 from comfy.ldm.ideogram4.model import Ideogram4Attention, _split_half_rope_matrix, ASSISTANT_PROMPT_TOKENS
@@ -41,6 +41,15 @@ class Ideogram4Pipeline(ComfyPipeline):
         )
         self.latent_format = comfy.latent_formats.Ideogram46() if is_46 else comfy.latent_formats.Flux2()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+
+    def get_target_modules(self, target_model):
+        target_modules = super().get_target_modules(target_model)
+        # The per-block AdaLN modulation is a Linear inside Ideogram4TransformerBlock, so the
+        # class-based sweep includes it. The official Ideogram recipe trains attention + MLP
+        # only (as Fizgig does); include_adaln = false drops it from the adapter targets.
+        if self.model_config.get('include_adaln', True):
+            return target_modules
+        return [m for m in target_modules if not m.endswith('.adaln_modulation')]
 
     def to_layers(self):
         diffusion_model = self.diffusion_model
@@ -158,29 +167,47 @@ class Ideogram4Pipeline(ComfyPipeline):
             mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
 
         timestep_sample_method = self.model_config.get('timestep_sample_method', 'logit_normal')
+        approx_shift = timestep_sample_method == 'logit_normal' and self.model_config.get('approx_shift', False)
 
         if timestep_sample_method == 'logit_normal':
             dist = torch.distributions.normal.Normal(0, 1)
         elif timestep_sample_method == 'uniform':
             dist = torch.distributions.uniform.Uniform(0, 1)
+        elif timestep_sample_method == 'cosine_mix':
+            dist = None
         else:
             raise NotImplementedError()
 
-        if timestep_quantile is not None:
+        if timestep_sample_method == 'cosine_mix':
+            # sigmoid_scale does not apply to this method
+            if timestep_quantile is not None:
+                q = torch.full((bs,), timestep_quantile, device=device)
+            else:
+                q = torch.rand((bs,), device=device)
+            t = cosine_mix_icdf(q)
+        elif timestep_quantile is not None:
             t = dist.icdf(torch.full((bs,), timestep_quantile, device=device))
         else:
             t = dist.sample((bs,)).to(device)
 
         if timestep_sample_method == 'logit_normal':
-            sigmoid_scale = self.model_config.get('sigmoid_scale', 1.0)
-            t = t * sigmoid_scale
-            t = torch.sigmoid(t)
+            if approx_shift:
+                # Ideogram 4.6's official timesteps: logit-normal mean 1, std 1
+                # (s = sigmoid(mean + std * z)). sigmoid_scale and shift are skipped.
+                mean = float(self.model_config.get('timestep_mean', 1.0))
+                std = float(self.model_config.get('timestep_std', 1.0))
+                t = torch.sigmoid(mean + std * t)
+            else:
+                sigmoid_scale = self.model_config.get('sigmoid_scale', 1.0)
+                t = t * sigmoid_scale
+                t = torch.sigmoid(t)
 
-        if shift := self.model_config.get('shift', None):
-            t = (t * shift) / (1 + (shift - 1) * t)
-        elif self.model_config.get('flux_shift', False):
-            mu = get_lin_function(y1=0.5, y2=1.15)((h // 2) * (w // 2))
-            t = time_shift(mu, 1.0, t)
+        if not approx_shift:
+            if shift := self.model_config.get('shift', None):
+                t = (t * shift) / (1 + (shift - 1) * t)
+            elif self.model_config.get('flux_shift', False):
+                mu = get_lin_function(y1=0.5, y2=1.15)((h // 2) * (w // 2))
+                t = time_shift(mu, 1.0, t)
 
         noise = torch.randn_like(latents)
         t_expanded = t.view(-1, 1, 1, 1)

@@ -121,27 +121,51 @@ def get_lin_function(x1: float = 256, y1: float = 0.5, x2: float = 4096, y2: flo
     return lambda x: m * x + b
 
 
+# Anchors for the cosine_mix quantile map (piecewise-linear interpolation).
+# Tuned so 12 stratified draws produce the target 12-step Euler influence
+# profile 10.5, 10.3, 10.0, 9.8, 9.6, 9.3, 8.9, 8.5, 7.9, 6.7, 4.7, 1.8 %:
+# front-loaded like the cosine map, with logit_normal(s=2.25)-style total
+# coverage (98%) and a gentle finish.
+COSINE_MIX_Q_ANCHORS = (0.0, 1 / 24, 3 / 24, 5 / 24, 7 / 24, 9 / 24, 11 / 24, 13 / 24, 15 / 24, 17 / 24, 19 / 24, 21 / 24, 23 / 24, 1.0)
+COSINE_MIX_T_ANCHORS = (0.0, 0.018, 0.065, 0.132, 0.211, 0.296, 0.385, 0.478, 0.574, 0.672, 0.772, 0.875, 0.980, 1.0)
+
+
+def cosine_mix_icdf(q):
+    """Quantile (inverse CDF) function of the 'cosine_mix' timestep distribution:
+    a piecewise-linear quantile map, front-loaded (heaviest influence at the
+    high-noise start, smooth glide, gentle low-noise finish)."""
+    q = q.clamp(0.0, 1.0)
+    anchors_q = torch.tensor(COSINE_MIX_Q_ANCHORS, device=q.device, dtype=q.dtype)
+    anchors_t = torch.tensor(COSINE_MIX_T_ANCHORS, device=q.device, dtype=q.dtype)
+    idx = (torch.searchsorted(anchors_q, q, right=True) - 1).clamp(0, len(COSINE_MIX_Q_ANCHORS) - 2)
+    q0, q1 = anchors_q[idx], anchors_q[idx + 1]
+    t0, t1 = anchors_t[idx], anchors_t[idx + 1]
+    return t0 + (t1 - t0) * (q - q0) / (q1 - q0)
+
+
 def get_t_distribution(model_config):
     timestep_sample_method = model_config.get('timestep_sample_method', 'logit_normal')
-
-    if timestep_sample_method == 'logit_normal':
-        dist = torch.distributions.normal.Normal(0, 1)
-    elif timestep_sample_method == 'uniform':
-        dist = torch.distributions.uniform.Uniform(0, 1)
-    else:
-        raise NotImplementedError()
 
     n_buckets = 10_000
     delta = 1 / n_buckets
     min_quantile = delta
     max_quantile = 1 - delta
     quantiles = torch.linspace(min_quantile, max_quantile, n_buckets)
-    t = dist.icdf(quantiles)
 
     if timestep_sample_method == 'logit_normal':
+        dist = torch.distributions.normal.Normal(0, 1)
+        t = dist.icdf(quantiles)
         sigmoid_scale = model_config.get('sigmoid_scale', 1.0)
         t = t * sigmoid_scale
         t = torch.sigmoid(t)
+    elif timestep_sample_method == 'uniform':
+        dist = torch.distributions.uniform.Uniform(0, 1)
+        t = dist.icdf(quantiles)
+    elif timestep_sample_method == 'cosine_mix':
+        # sigmoid_scale does not apply to this method
+        t = cosine_mix_icdf(quantiles)
+    else:
+        raise NotImplementedError()
 
     return t
 

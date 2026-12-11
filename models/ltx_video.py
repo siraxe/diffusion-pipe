@@ -10,7 +10,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
-from utils.common import AUTOCAST_DTYPE
+from utils.common import AUTOCAST_DTYPE, cosine_mix_icdf
 from ltx_video.pipelines.pipeline_ltx_video import LTXVideoPipeline as OriginalLTXVideoPipeline
 from ltx_video.models.transformers.symmetric_patchifier import SymmetricPatchifier
 from ltx_video.models.autoencoders.causal_video_autoencoder import CausalVideoAutoencoder
@@ -154,10 +154,19 @@ class LTXVideoPipeline(BasePipeline):
             dist = torch.distributions.normal.Normal(0, 1)
         elif timestep_sample_method == 'uniform':
             dist = torch.distributions.uniform.Uniform(0, 1)
+        elif timestep_sample_method == 'cosine_mix':
+            dist = None
         else:
             raise NotImplementedError()
 
-        if timestep_quantile is not None:
+        if timestep_sample_method == 'cosine_mix':
+            # sigmoid_scale does not apply to this method
+            if timestep_quantile is not None:
+                q = torch.full((bs,), timestep_quantile, device=latents.device)
+            else:
+                q = torch.rand((bs,), device=latents.device)
+            t = cosine_mix_icdf(q)
+        elif timestep_quantile is not None:
             t = dist.icdf(torch.full((bs,), timestep_quantile, device=latents.device))
         else:
             t = dist.sample((bs,)).to(latents.device)

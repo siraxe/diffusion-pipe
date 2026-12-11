@@ -8,7 +8,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import ComfyPipeline, make_contiguous, PreprocessMediaFile
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, cosine_mix_icdf
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
 from comfy.ldm.flux.layers import timestep_embedding
@@ -148,10 +148,19 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
             dist = torch.distributions.normal.Normal(0, 1)
         elif timestep_sample_method == 'uniform':
             dist = torch.distributions.uniform.Uniform(0, 1)
+        elif timestep_sample_method == 'cosine_mix':
+            dist = None
         else:
             raise NotImplementedError()
 
-        if timestep_quantile is not None:
+        if timestep_sample_method == 'cosine_mix':
+            # sigmoid_scale does not apply to this method
+            if timestep_quantile is not None:
+                q = torch.full((bs,), timestep_quantile, device=device)
+            else:
+                q = torch.rand((bs,), device=device)
+            t = cosine_mix_icdf(q)
+        elif timestep_quantile is not None:
             t = dist.icdf(torch.full((bs,), timestep_quantile, device=device))
         else:
             t = dist.sample((bs,)).to(device)
